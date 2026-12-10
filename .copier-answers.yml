@@ -1,0 +1,19 @@
+# Changes here will be overwritten by Copier; NEVER EDIT MANUALLY
+_commit: v2.3.0
+_src_path: https://github.com/napari/napari-plugin-template
+display_name: Magic Brush Tools
+email: anniek.stokkermans@gmail.com
+full_name: Anniek Stokkermans
+github_repository_url: provide later
+github_username_or_organization: AnniekStok
+include_reader_plugin: false
+include_sample_data_plugin: false
+include_widget_plugin: false
+include_writer_plugin: false
+install_dependabot: true
+install_precommit: false
+license: BSD-3
+module_name: napari_magic_brush_tools
+plugin_name: napari-magic-brush-tools
+short_description: Modified Labels controls for erasing and painting with intensity
+    based snapping.
