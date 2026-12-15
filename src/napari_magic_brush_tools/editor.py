@@ -1049,17 +1049,20 @@ class LabelEditor(EditorKeys):
     def on_mouse_drag(self, layer: Labels, event):
         """With the fragment tool, a click (not a drag, which pans) makes the clicked
         label the current label, Shift + (right) click splits it or merges another
-        label into it"""
+        label into it. These clicks are the tool's own: other handlers do
+        not get them. Clicks with Ctrl/Cmd or Alt are left to the other handlers."""
 
         target = self.target_layer
         if target is None or not self._fragment_tool() or not target.visible:
             return
         previous_label = target.selected_label
-        shift = 'Shift' in set(event.modifiers)
+        modifiers = set(event.modifiers)
+        if modifiers & {'Control', 'Meta', 'Alt'}:
+            return
+        shift = 'Shift' in modifiers
         if event.button != 1 and not (event.button == 2 and shift):
             return
-        if shift:
-            self._claim_press(layer)
+        self._claim_press(layer)
         position = self._data_position(event)
         if position is not None:
             value = self._label_at(position)
