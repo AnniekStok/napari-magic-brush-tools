@@ -6,3 +6,9 @@ visibility: public
 # categories: []
 contributions:
   commands:
+    - id: napari-magic-brush-tools.widget
+      python_name: napari_magic_brush_tools.magic_brush_tools:MagicBrushWidget
+      title: Magic brush tools
+  widgets:
+    - command: napari-magic-brush-tools.widget
+      display_name: Magic brush tools

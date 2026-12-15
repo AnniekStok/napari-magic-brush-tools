@@ -29,7 +29,13 @@ requires-python = ">=3.11"
 # or any other Qt bindings directly (e.g. PyQt5, PySide2).
 # See best practices: https://napari.org/stable/plugins/building_a_plugin/best_practices.html
 dependencies = [
+    "napari>=0.10",
+    "napari-orthogonal-views>=v0.6.0rc3",
     "numpy",
+    "qtpy",
+    "scikit-image",
+    "scipy",
+    "superqt",
 ]
 
 [project.optional-dependencies]
@@ -41,6 +47,9 @@ all = ["napari[all]"]
 dev = [
     "tox-uv",
     "pytest",  # https://docs.pytest.org/en/latest/contents.html
+    "pytest-qt",
+    "napari[pyqt6]",
+    "pyqt6<6.12", 
     "pytest-cov",  # https://pytest-cov.readthedocs.io/en/latest/
 ]
 
@@ -60,7 +69,7 @@ include-package-data = true
 where = ["src"]
 
 [tool.setuptools.package-data]
-"*" = ["*.yaml"]
+"*" = ["*.yaml", "icons/*.svg"]
 
 [tool.setuptools_scm]
 write_to = "src/napari_magic_brush_tools/_version.py"
