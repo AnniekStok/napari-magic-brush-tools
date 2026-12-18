@@ -1,9 +1,9 @@
 """The plugin's dock widget, above napari's layer controls, with additional painting
 and label editing controls:
 - dropdown menu to select a matching image layer to link to (linked when chosen).
-- tolerance slider for the brushes.
-- three buttons: snappy eraser, snappy brush, and 'fragmentation' tool for splitting and merging labels.
-- the type of boundaries, as a switch: light to dark edges for objects like nuclei and dark-light-dark transitions for membranes.
+- controls: tolerance slider for the brushes, smoothness slider for dilate/erode/smooth, a slider for label 1 <-> label 2 to control the cut position.
+- four buttons: snappy eraser, snappy brush, 'fragmentation' tool for splitting and merging labels, and a dilate / erode / smooth tool.
+- for the brushes only: the type of boundaries, as a switch: light to dark edges for objects like nuclei and dark-light-dark transitions for membranes.
 """
 
 from __future__ import annotations
@@ -16,10 +16,13 @@ from typing import TYPE_CHECKING
 
 from napari._qt.widgets.qt_mode_buttons import QtModeRadioButton
 from napari.layers import Labels
-from qtpy.QtCore import QEvent, QPoint, Qt, QTimer, QSize
+from napari.utils.events import Event
+from qtpy.QtCore import QEvent, QSize, Qt, QTimer
 from qtpy.QtGui import QIcon
 from qtpy.QtWidgets import (
+    QAbstractButton,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDockWidget,
     QFrame,
@@ -27,33 +30,33 @@ from qtpy.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QSlider,
     QVBoxLayout,
     QWidget,
 )
 from superqt import QLabeledDoubleSlider
 
-from napari_magic_brush_tools.editor import MEMBRANES, NUCLEI
 from napari_magic_brush_tools.keybindings import (
     ERASE_TOOL,
     FRAGMENT_TOOL,
+    MORPH_TOOL,
     PAINT_TOOL,
 )
 
 if TYPE_CHECKING:
+    from napari_magic_brush_tools.editor import LabelEditor
     from napari_magic_brush_tools.magic_brush_tools import MagicBrushTools
-
-ICONS = Path(__file__).parent / 'icons'
 
 # boundary button icons and explanation
 BOUNDARY_BUTTONS = {
-    NUCLEI: (
+    'nuclei': (
         'nuclei-edges.svg',
         (
             'Nuclei-like boundaries: an edge from bright to dark. The snapped '
             'brush stops at the edge.'
         ),
     ),
-    MEMBRANES: (
+    'membranes': (
         'membrane-edges.svg',
         (
             'Membrane-like boundaries: a bright line between touching cells (dark '
@@ -66,7 +69,6 @@ BOUNDARY_BUTTONS = {
 TOOL_BUTTONS = {
     ERASE_TOOL: (
         'erase-snap.svg',
-        'erase_button',
         (
             'Snapped eraser (Shift+1): erases the region grown from the mouse up to '
             'the edges of the linked image, within the brush.'
@@ -74,7 +76,6 @@ TOOL_BUTTONS = {
     ),
     PAINT_TOOL: (
         'paint-snap.svg',
-        'paint_button',
         (
             'Snapped paint brush (Shift+2): paints the region grown from the mouse up '
             'to the edges of the linked image, within the brush.'
@@ -82,22 +83,52 @@ TOOL_BUTTONS = {
     ),
     FRAGMENT_TOOL: (
         'fragment.svg',
-        'polygon_button',
         (
             'Fragment tool (Shift+3) for splitting and merging labels. \n To split a '
             'label in two, click on one side of the label, and then shift+click '
             'elsewhere on the label to set two seeds. The split will happen somewhere '
-            'between these two points depending on the gradients of the linked '
-            'intensity image.'
+            'between these two points depending on the linked intensity image and '
+            'the shape of the label. The split is previewed with outlines, you can move the '
+            'cut position with the slider (or . and ,). Confirm with ENTER and discard with'
+            'ESCAPE. Shift+right click deletes the second part instead of assigning a new label. '
+            'Shift+click in another label merges the two clicked labels. Follows n edit dims'
+        ),
+    ),
+    MORPH_TOOL: (
+        'erode-dilate-smooth.svg',
+        (
+            'Dilate / erode / smooth tool (Shift+4): the current (clicked) label is outlined '
+            'in green. [ erodes it, ] dilates it and \\ smooths it. Confirm with ENTER. Follows n edit dims and preserve labels.'
+        ),
+    ),
+}
+
+# the setting of the slider with each tool (None: the others), and its tooltip
+SLIDERS = {
+    None: (
+        'tolerance',
+        (
+            'Change with . and , buttons. The snapped paint brush and eraser grow '
+            'from the pixel under the mouse up to edges in the image. Changing the '
+            'tolerance impacts what is perceived as flat, so an increased tolerance '
+            'crosses weaker edges.'
+        ),
+    ),
+    MORPH_TOOL: (
+        'smoothness',
+        (
+            'Change with . and , buttons. How much \\ smooths the label of the '
+            'dilate / erode / smooth tool.'
         ),
     ),
 }
 
 
 def icon_path(name: str, theme: str) -> str | None:
-    """An icon of ICONS in the icon color of a napari theme, None if it is not there."""
+    """An icon of the icons folder in the icon color of a napari theme, None if it
+    is not there."""
 
-    path = ICONS / name
+    path = Path(__file__).parent / 'icons' / name
     if not path.exists():
         return None
     try:
@@ -114,31 +145,6 @@ def icon_path(name: str, theme: str) -> str | None:
     return out.as_posix()
 
 
-class _NoLayer:
-    """(napari's mode buttons hold a layer: the panel's set the tools themselves)"""
-
-
-_NO_LAYER = _NoLayer()
-
-
-def _tool_button(tooltip: str) -> QtModeRadioButton:
-    """A button styled as napari's mode buttons, that does not set a mode itself."""
-
-    button = QtModeRadioButton(
-        _NO_LAYER, 'magic_brush_tool', None, tooltip=tooltip
-    )
-    button.setAutoExclusive(False)
-    return button
-
-
-def _set_quietly(slider, value: float) -> None:
-    """Show a value on a slider without calling back."""
-
-    blocked = slider.blockSignals(True)
-    slider.setValue(value)
-    slider.blockSignals(blocked)
-
-
 class MagicPanel(QWidget):
     """The plugin's dock widget, of the active labels layer. Once docked, it moves above
       napari's layer controls and closing the dock removes the tools."""
@@ -147,20 +153,20 @@ class MagicPanel(QWidget):
         super().__init__()
         self.tools = tools
         self.layer: Labels | None = None
-        self.dock = None 
-        self._controls = None  
+        self.dock = None
+        self._controls = None
         self._linking = False
 
         # mimic layer controls layout
         QVBoxLayout(self).setContentsMargins(0, 0, 0, 0)
         self.box = QFrame()
         self.box.setObjectName('magicBrushPanel')
-        self.box.setProperty('foreground', True) 
+        self.box.setProperty('foreground', True)
         self.box.setStyleSheet('#magicBrushPanel { border-radius: 2px; }')
         self.layout().addWidget(self.box)
         grid = QGridLayout(self.box)
         grid.setSpacing(4)
-        grid.setColumnStretch(1, 1) 
+        grid.setColumnStretch(1, 1)
 
         # the image dropdown to link a layer
         self.image_combo = QComboBox()
@@ -171,32 +177,59 @@ class MagicPanel(QWidget):
         grid.addWidget(QLabel('image:'), 0, 0)
         grid.addWidget(self.image_combo, 0, 1)
 
-        # tolerance slider 
-        self.tolerance_slider = QLabeledDoubleSlider(Qt.Orientation.Horizontal)
-        self.tolerance_slider.setRange(0.0, 1.0)
-        self.tolerance_slider.setSingleStep(0.05)
-        self.tolerance_slider.setDecimals(2)
-        self.tolerance_slider.setToolTip(
-            'Change with . and , buttons. The snapped paint brush and eraser grow from the pixel under the mouse '
-            'up to edges in the image. Changing the tolerance impacts what is '
-            'perceived as flat, so an increased tolerance crosses weaker edges. '
-            "At 1, the brush does not snap at all and behaves like the normal brush. "
-        )
-        self.tolerance_slider.valueChanged.connect(self._on_tolerance_changed)
-        self.tolerance_label = QLabel('tolerance:')
-        grid.addWidget(self.tolerance_label, 2, 0)
-        grid.addWidget(self.tolerance_slider, 2, 1)
+        # tolerance and smoothness slider
+        self.slider = QLabeledDoubleSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0.0, 1.0)
+        self.slider.setSingleStep(0.05)
+        self.slider.setDecimals(2)
+        self.slider.valueChanged.connect(self._on_slider_changed)
+        self.slider_label = QLabel()
+        grid.addWidget(self.slider_label, 2, 0)
+        grid.addWidget(self.slider, 2, 1)
 
-        # the tool buttons and the boundary buttons (placed with the _align function)
+        # split slider for fragment tool
+        self.split_labels = (QLabel('1'), QLabel('2'))
+        self.split_labels[0].setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.split_slider = QSlider(Qt.Orientation.Horizontal)
+        self.split_slider.setRange(0, 100)
+        self.split_slider.valueChanged.connect(self._on_split_slider_changed)
+        self.split_widget = QWidget()
+        split_layout = QHBoxLayout(self.split_widget)
+        split_layout.setContentsMargins(0, 0, 0, 0)
+        split_layout.addWidget(self.split_slider)
+        split_layout.addWidget(self.split_labels[1])
+        for widget in (*self.split_labels, self.split_slider):
+            widget.setToolTip(
+                'Change with . and , buttons. Where the cut of the previewed split '
+                'lies: the handle divides the label into part 1 and part 2 '
+                '(magenta: new label, red: deleted), by size.'
+            )
+        grid.addWidget(self.split_labels[0], 2, 0)
+        grid.addWidget(self.split_widget, 2, 1)
+        self.split_labels[0].hide()
+        self.split_widget.hide()
+
+        # tool buttons
         self.tool_row = QWidget()
         self.tool_row.setFixedHeight(28)
+        row_layout = QHBoxLayout(self.tool_row)
+        row_layout.setContentsMargins(34, 0, 0, 0) # add margin to the left to line up with napari's eraser
+        row_layout.setSpacing(2)
         self.tool_buttons: dict[str, QtModeRadioButton] = {}
-        for tool, (_, _, tooltip) in TOOL_BUTTONS.items():
-            button = _tool_button(tooltip)
-            button.setParent(self.tool_row)
+        for tool, (_, tooltip) in TOOL_BUTTONS.items():
+            button = QtModeRadioButton(
+                self, 'magic_brush_tool', None, tooltip=tooltip
+            )
+            button.setAutoExclusive(False)
             button.clicked.connect(partial(self._on_tool_clicked, tool))
             self.tool_buttons[tool] = button
-        self.mode_switch = QWidget(self.tool_row)
+            row_layout.addWidget(button)
+        row_layout.addStretch(1)
+
+        # buttons to switch modes
+        self.mode_switch = QWidget()
         switch_layout = QHBoxLayout(self.mode_switch)
         switch_layout.setContentsMargins(0, 0, 0, 0)
         switch_layout.setSpacing(0)
@@ -220,20 +253,36 @@ class MagicPanel(QWidget):
             self._boundary_group.addButton(button)
             self.boundary_buttons[boundary] = button
             switch_layout.addWidget(button)
-        self.boundary_buttons[NUCLEI].setChecked(True)
+        self.boundary_buttons['nuclei'].setChecked(True)
+
+        # preserve interfaces checkbox for the morph tool
+        self.interfaces_checkbox = QCheckBox('preserve interfaces')
+        self.interfaces_checkbox.setToolTip(
+            'Eroding and smoothing keep the borders with touching labels.'
+        )
+        self.interfaces_checkbox.setFixedHeight(28)
+        self.interfaces_checkbox.setChecked(True)
+        self.interfaces_checkbox.toggled.connect(self._on_interfaces_toggled)
+        self.interfaces_checkbox.hide()
+
+        row_layout.addWidget(self.mode_switch)
+        row_layout.addWidget(self.interfaces_checkbox)
         grid.addWidget(self.tool_row, 3, 0, 1, 2)
+
+        # keep size otherwise the layers list jumps up and down when switching between labels and non-labels layers.
         for widget in (self.tool_row, self.mode_switch):
-            widget.setProperty('foreground', True)  
+            widget.setProperty('foreground', True)
         for widget in (
             self.box,
-            self.tolerance_label,
-            self.tolerance_slider,
+            self.slider_label,
+            self.slider,
             self.tool_row,
         ):
             policy = widget.sizePolicy()
-            policy.setRetainSizeWhenHidden(True) # keep size otherwise the layers list jumps up and down when switching between labels and non-labels layers.
+            policy.setRetainSizeWhenHidden(True)
             widget.setSizePolicy(policy)
 
+        # connect to layer updates
         viewer = tools.viewer
         viewer.layers.selection.events.active.connect(self._update)
         viewer.layers.events.inserted.connect(self._update)
@@ -243,20 +292,18 @@ class MagicPanel(QWidget):
         self._update()
 
     @property
-    def editor(self):
+    def editor(self) -> LabelEditor | None:
         return self.tools.editors.get(self.layer) if self.layer else None
 
     # dock
 
-    def event(self, event) -> bool:
+    def event(self, event: QEvent) -> bool:
         if event.type() == QEvent.Type.ParentChange:
             parent = self.parentWidget()
             if isinstance(parent, QDockWidget):
                 self.dock = parent
-                parent.dockLocationChanged.connect(self._schedule_align)
-                parent.topLevelChanged.connect(self._schedule_align)
                 QTimer.singleShot(0, self._place)
-            elif self.dock is not None:  
+            elif self.dock is not None:
                 self.dock = None
                 self.tools.close()
         return super().event(event)
@@ -281,11 +328,10 @@ class MagicPanel(QWidget):
                 window.splitDockWidget(controls, self.dock, Qt.Orientation.Vertical)
                 window.splitDockWidget(self.dock, controls, Qt.Orientation.Vertical)
         self._update()
-        self._schedule_align()
 
     # active layer
 
-    def _update(self, event=None) -> None:
+    def _update(self, event: Event | None = None) -> None:
         """Show the panel of the active labels layer."""
 
         layer = self.tools.viewer.layers.selection.active
@@ -293,7 +339,7 @@ class MagicPanel(QWidget):
         if layer is not self.layer:
             self.layer = layer
             self._join_controls()
-        self.box.setVisible(layer is not None) 
+        self.box.setVisible(layer is not None)
         if layer is not None:
             self._refresh_images()
             self._link_chosen()
@@ -315,17 +361,17 @@ class MagicPanel(QWidget):
             container = self.tools.viewer.window._qt_viewer.controls
             self._controls = container.widgets.get(self.layer)
         if self._controls is None:
-            QTimer.singleShot(0, self._join_later)
+
+            def join_later() -> None:
+                if self._controls is None and self.layer is not None:
+                    self._join_controls()
+
+            QTimer.singleShot(0, join_later)
             return
         for button in self.tool_buttons.values():
             self._controls.button_group.addButton(button)
         self._controls.button_group.buttonClicked.connect(self._on_napari_button)
         self.sync_tool()
-        self._schedule_align()
-
-    def _join_later(self) -> None:
-        if self._controls is None and self.layer is not None:
-            self._join_controls()
 
     # link image to labels layer
 
@@ -343,7 +389,7 @@ class MagicPanel(QWidget):
                 self.image_combo.setCurrentIndex(self.image_combo.count() - 1)
         self.image_combo.blockSignals(blocked)
 
-    def _link_chosen(self, index=None) -> None:
+    def _link_chosen(self, index: int | None = None) -> None:
         """Link the chosen image."""
 
         image = self.image_combo.currentData()
@@ -353,9 +399,9 @@ class MagicPanel(QWidget):
         if image is None or (editor is not None and editor.image_layer is image):
             self.show_tools()
             return
-        self._linking = True 
+        self._linking = True
         try:
-            self.tools.link(self.layer, image)  
+            self.tools.link(self.layer, image)
         finally:
             self._linking = False
 
@@ -365,27 +411,67 @@ class MagicPanel(QWidget):
         editor = self.editor
         linked = editor is not None
         if linked:
-            _set_quietly(self.tolerance_slider, editor.tolerance)
             self.boundary_buttons[editor.boundary].setChecked(True)
+            self.interfaces_checkbox.setChecked(editor.preserve_interfaces)
         for widget in (
-            self.tolerance_label,
-            self.tolerance_slider,
+            self.slider_label,
+            self.slider,
             self.tool_row,
         ):
             widget.setVisible(linked)
         self.sync_tool()
         self._set_icons()
-        self._schedule_align()
 
-    def set_tolerance_slider(self) -> None:
-        """Show the editor's tolerance (e.g. changed with keys)."""
+    def update_slider(self) -> None:
+        """Show the editor's tolerance, smoothness, or split slider, and the switch or the
+        checkbox, depending on the active tool."""
 
+        editor = self.editor
+        tool = None if editor is None else editor.active_tool()
+        setting, tooltip = SLIDERS.get(tool, SLIDERS[None])
+        self.slider_label.setText(f'{setting}:')
+        self.slider.setToolTip(tooltip)
+        fragment = tool == FRAGMENT_TOOL
+        splitting = fragment and editor.splitting()
+        if editor is not None:  # (else show_tools hides the rows)
+            self.slider_label.setVisible(not fragment)
+            self.slider.setVisible(not fragment)
+            blocked = self.slider.blockSignals(True)
+            self.slider.setValue(getattr(editor, setting))
+            self.slider.blockSignals(blocked)
+        self.split_labels[0].setVisible(fragment)
+        self.split_widget.setVisible(fragment)
+        self.split_widget.setEnabled(splitting)
+        self.split_labels[0].setEnabled(splitting)
+        self.mode_switch.setVisible(tool not in (FRAGMENT_TOOL, MORPH_TOOL))
+        self.interfaces_checkbox.setVisible(tool == MORPH_TOOL)
+        deleting = splitting and editor._split['delete']
+        # the colors of the outlines: green, and magenta (new label) or red (deleted)
+        for label, color in zip(
+            self.split_labels,
+            ('rgb(0, 255, 0)', 'rgb(255, 0, 0)' if deleting else 'rgb(255, 0, 255)'),
+            strict=True,
+        ):
+            label.setStyleSheet(f'color: {color}; font-weight: bold;')
+        self.split_slider.blockSignals(True)
+        self.split_slider.setValue(
+            round(editor.split_position * 100) if splitting else 100 // 2
+        )
+        self.split_slider.blockSignals(False)
+
+    def _on_slider_changed(self, value: float) -> None:
         if (editor := self.editor) is not None:
-            _set_quietly(self.tolerance_slider, editor.tolerance)
+            setting = SLIDERS.get(editor.active_tool(), SLIDERS[None])[0]
+            getattr(editor, f'set_{setting}')(value)
 
-    def _on_tolerance_changed(self, value: float) -> None:
+    def _on_split_slider_changed(self, value: int) -> None:
         if (editor := self.editor) is not None:
-            editor.set_tolerance(value)
+            editor.set_split_position(value / 100)
+
+    def _on_interfaces_toggled(self, checked: bool) -> None:
+        if (editor := self.editor) is not None:
+            editor.set_preserve_interfaces(checked)
+            self.tools.settings(self.layer)['preserve_interfaces'] = checked
 
     def _on_boundary_clicked(self, boundary: str) -> None:
         if (editor := self.editor) is not None:
@@ -399,7 +485,7 @@ class MagicPanel(QWidget):
             editor.set_tool(tool)
         self.sync_tool()
 
-    def _on_napari_button(self, button) -> None:
+    def _on_napari_button(self, button: QAbstractButton) -> None:
         """Deactivate the special tool."""
 
         if button in self.tool_buttons.values():
@@ -412,6 +498,7 @@ class MagicPanel(QWidget):
 
         editor = self.editor
         tool = editor.active_tool() if editor is not None else None
+        self.update_slider()
         if tool is not None:
             self.tool_buttons[tool].setChecked(True)  # uncheck napari's tool
             return
@@ -426,72 +513,18 @@ class MagicPanel(QWidget):
                 ):
                     button.setChecked(True)  # unchecks magic tool
                     return
-        for button in self.tool_buttons.values():  
+        for button in self.tool_buttons.values():
             if button.group() is None:
                 button.setChecked(False)
 
-    # align tools with napari's
-
-    def _schedule_align(self) -> None:
-        QTimer.singleShot(0, self._align) 
-
-    def _controls_below(self):
-        """napari's controls of the layer if the dock is right above napari's dock
-        of the layer controls."""
-
-        with suppress(AttributeError, RuntimeError):
-            qt_viewer = self.tools.viewer.window._qt_viewer
-            controls = qt_viewer.dockLayerControls
-            dock = self.dock
-            if dock.isFloating() or controls.isFloating() or controls.isHidden():
-                return None
-            ours, theirs = dock.geometry(), controls.geometry()
-            if (ours.left(), ours.width()) == (theirs.left(), theirs.width()) and (
-                0 <= theirs.top() - ours.bottom() <= 12  # (the dock separator)
-            ):
-                return self._controls
-        return None
-
-    def _align(self) -> None:
-        """Place the tool buttons above napari's buttons (see TOOL_BUTTONS) if the
-        dock is right above napari's layer controls, else next to each other, and
-        the switch at the right of the row (after the tool buttons if the row is
-        too narrow)."""
-
-        with suppress(RuntimeError):  # (deleted)
-            x = 0
-            below = self._controls_below()
-            for tool, (_, name, _) in TOOL_BUTTONS.items():
-                button = self.tool_buttons[tool]
-                napari_button = getattr(below, name, None)
-                with suppress(RuntimeError):
-                    if napari_button is not None and napari_button.isVisible():
-                        x = self.tool_row.mapFromGlobal(
-                            napari_button.mapToGlobal(QPoint(0, 0))
-                        ).x()
-                button.move(x, 0)
-                x += button.width() + 4
-            switch = self.mode_switch
-            switch.adjustSize()
-            self.tool_row.setMinimumWidth(x + switch.width())  # (not cut off)
-            switch.move(max(x, self.tool_row.width() - switch.width()), 0)
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._schedule_align()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._schedule_align()
-
     # icons in the theme's color
 
-    def _set_icons(self, event=None) -> None:
+    def _set_icons(self, event: Event | None = None) -> None:
         """Give the buttons their icons in the theme's icon color. The tool buttons are napari's mode buttons, which draw their icon as
         the indicator's image."""
 
         theme = self.tools.viewer.theme
-        for tool, (icon, _, _) in TOOL_BUTTONS.items():
+        for tool, (icon, _) in TOOL_BUTTONS.items():
             path = icon_path(icon, theme)
             self.tool_buttons[tool].setStyleSheet(
                 f'QtModeRadioButton::indicator {{ image: url("{path}"); }}'

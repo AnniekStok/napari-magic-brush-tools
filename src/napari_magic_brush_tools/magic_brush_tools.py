@@ -1,21 +1,24 @@
 """
-Docked above napari's layer controls for labels layers. Closing it removes the tools. 
-The label editors (editor.LabelEditor) with the special functionalities are kept here, one per labels layer. 
+Docked above napari's layer controls for labels layers. Closing it removes the tools.
+The label editors (editor.LabelEditor) with the special functionalities are kept here, one per labels layer.
 The connection to the ortho view manager is also set up here.
 """
 
 from __future__ import annotations
 
 import weakref
+from collections.abc import Callable, Generator
 from contextlib import suppress
 
-from napari.viewer import Viewer
 from napari.layers import Image, Labels
+from napari.utils.events import Event
 from napari.utils.notifications import show_info
+from napari.viewer import Viewer
 from qtpy.QtCore import QTimer
 
+from napari_magic_brush_tools.brush import set_special_paint_brush
 from napari_magic_brush_tools.controls import MagicPanel
-from napari_magic_brush_tools.editor import NUCLEI, LabelEditor, snap_brush
+from napari_magic_brush_tools.editor import LabelEditor
 from napari_magic_brush_tools.keybindings import (
     EDITOR_CALLBACK,
     KEYS,
@@ -67,7 +70,9 @@ class MagicBrushTools:
         if labels not in self._settings:
             self._settings[labels] = {
                 'tolerance': 0.5,
-                'boundary': NUCLEI,
+                'boundary': 'nuclei',
+                'smoothness': 0.5,
+                'preserve_interfaces': True,
             }
         return self._settings[labels]
 
@@ -88,16 +93,24 @@ class MagicBrushTools:
         editor.image_layer = image
         editor.tolerance = settings['tolerance']
         editor.boundary = settings['boundary']
+        editor.smoothness = settings['smoothness']
+        editor.preserve_interfaces = settings['preserve_interfaces']
 
-        def on_tolerance(value):
-            settings['tolerance'] = value
-            self._execute_layer_controls_method(labels, 'set_tolerance_slider')
+        def on_setting(name: str, value: float) -> None:
+            settings[name] = value
+            self._execute_layer_controls_method(labels, 'update_slider')
 
-        editor.on_tolerance_changed = on_tolerance
+        editor.on_tolerance_changed = lambda value: on_setting('tolerance', value)
+        editor.on_smoothness_changed = lambda value: on_setting(
+            'smoothness', value
+        )
         editor.on_tool_changed = lambda: self._execute_layer_controls_method(
             labels, 'sync_tool'
         )
         editor.on_keys_changed = self._sync_ortho
+        editor.on_split_changed = lambda: self._execute_layer_controls_method(
+            labels, 'update_slider'
+        )
         self.editors[labels] = editor
         editor.set_target(labels)
         self._execute_layer_controls_method(labels, 'show_tools')
@@ -121,11 +134,11 @@ class MagicBrushTools:
             with suppress(RuntimeError):  # (deleted)
                 getattr(panel, method)()
 
-    def _on_layer_removed(self, event) -> None:
+    def _on_layer_removed(self, event: Event) -> None:
         """Unlink a labels layer when it, its image or its outline is removed."""
 
         for labels, editor in list(self.editors.items()):
-            if event.value in (labels, editor.image_layer, editor.overlay):
+            if event.value in (labels, editor.image_layer, editor.preview_layer):
                 self.unlink(labels)
 
     # clean up
@@ -159,7 +172,7 @@ class MagicBrushTools:
 
     # ortho view connection
 
-    def _register_ortho_hook(self):
+    def _register_ortho_hook(self) -> weakref.ref | None:
         """Add connect_ortho_layer in a hook to the ortho view manager of the viewer. Returns a weak reference to the manager (None without
         napari-orthogonal-views)."""
 
@@ -169,7 +182,9 @@ class MagicBrushTools:
             return None
         tools = weakref.ref(self)
 
-        def magic_brush_hook(orig_layer, copied_layer):
+        def magic_brush_hook(
+            orig_layer: Labels, copied_layer: Labels
+        ) -> list | None:
             if (current := tools()) is not None:
                 return current.connect_ortho_layer(orig_layer, copied_layer)
             return None
@@ -191,19 +206,19 @@ class MagicBrushTools:
         def editor() -> LabelEditor | None:
             return self.editors.get(orig_layer)
 
-        def on_move(layer, event):
+        def on_move(layer: Labels, event: Event) -> None:
             if (current := editor()) is not None:
                 current.on_mouse_move(layer, event)
 
-        def on_drag(layer, event):
+        def on_drag(layer: Labels, event: Event) -> Generator | None:
             if (current := editor()) is not None:
                 return current.on_mouse_drag(layer, event)
             return None
 
         setattr(on_drag, EDITOR_CALLBACK, True)
 
-        def key_handler(key):
-            def handler(layer):
+        def key_handler(key: str) -> Callable:
+            def handler(layer: Labels) -> None:
                 if (current := editor()) is not None:
                     current.on_key(key, layer)
 
@@ -213,16 +228,16 @@ class MagicBrushTools:
         handlers = {key: key_handler(key) for key in KEYS}
         previous = {}
 
-        def sync(event=None):
+        def sync(event: Event | None = None) -> None:
             for key, binding in key_bindings(copied_layer).items():
                 if not getattr(binding, EDITOR_CALLBACK, False):
                     previous[key] = binding
             current = editor()
             if current is None:
-                snap_brush(copied_layer, None)
+                set_special_paint_brush(copied_layer, None)
                 set_key_bindings(copied_layer, previous)
                 return
-            snap_brush(copied_layer, current.brush_draw(copied_layer))
+            set_special_paint_brush(copied_layer, current.brush_draw(copied_layer))
             copied_layer.brush_size = orig_layer.brush_size
             active = current.active_keys()
             set_key_bindings(
@@ -250,7 +265,7 @@ class MagicBrushTools:
 
 # install
 
-def get_tools(viewer) -> MagicBrushTools | None:
+def get_tools(viewer: Viewer) -> MagicBrushTools | None:
     """The magic brush tools of a viewer (None if they are not installed)."""
 
     tools = _TOOLS.get(id(viewer))
@@ -270,7 +285,7 @@ class MagicBrushWidget(MagicPanel):
         tools.panel = self
 
 
-def install(viewer) -> MagicBrushTools:
+def install(viewer: Viewer) -> MagicBrushTools:
     """Dock the magic brush panel above the layer controls of a viewer (as the
     plugin menu does). Returns the tools of the viewer."""
 
@@ -282,7 +297,7 @@ def install(viewer) -> MagicBrushTools:
     return tools
 
 
-def uninstall(viewer) -> None:
+def uninstall(viewer: Viewer) -> None:
     """Remove the magic brush tools of a viewer (unlinking its labels layers)."""
 
     if (tools := get_tools(viewer)) is not None:

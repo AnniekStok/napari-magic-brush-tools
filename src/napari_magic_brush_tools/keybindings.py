@@ -1,6 +1,15 @@
-"""The keys of the magic brush tools: Shift + 1, 2, 3 pick a tool, , and . change
-the tolerance, and Control paints the outline of a pen. EditorKeys is mixed into
-editor.LabelEditor."""
+"""The keys of the magic brush tools.
+
+- Shift + 1, 2, 3, 4 pick a tool.
+- , and . change the tolerance of the brushes, the cut of the split, and the smoothness
+- [ ] \\ erode, dilate and smooth with the dilate / erode / smooth tool.
+- Enter applies and Escape discards (a split, or the changes of the dilate / erode /
+  smooth tool).
+- Control paints the outline of a pen.
+
+The keys are bound on the edited layer while it is visible, and the bindings from
+before are restored afterwards. EditorKeys is mixed into editor.LabelEditor.
+"""
 
 import sys
 from collections.abc import Callable
@@ -9,48 +18,17 @@ from contextlib import suppress
 from napari.layers import Labels
 from napari.utils.key_bindings import coerce_keybinding
 from qtpy.QtCore import QEvent, QObject, Qt
-from qtpy.QtGui import QInputDevice
+from qtpy.QtGui import QInputDevice, QKeyEvent
 
 # the tools, picked with Shift + digit
 ERASE_TOOL, PAINT_TOOL, FRAGMENT_TOOL = 'erase', 'paint', 'fragment'
-TOOL_KEYS = {1: ERASE_TOOL, 2: PAINT_TOOL, 3: FRAGMENT_TOOL}
+MORPH_TOOL = 'dilate / erode / smooth'
+TOOL_KEYS = {1: ERASE_TOOL, 2: PAINT_TOOL, 3: FRAGMENT_TOOL, 4: MORPH_TOOL}
 
-# keys with precedence while editing: stricter / looser tolerance
-DEC_TOL_KEY = ','
-INC_TOL_KEY = '.'
-KEYS = (DEC_TOL_KEY, INC_TOL_KEY)
-QT_KEYS = {
-    DEC_TOL_KEY: (Qt.Key.Key_Comma,),
-    INC_TOL_KEY: (Qt.Key.Key_Period,),
-}
+# the keys that the editor binds on the edited layer
+KEYS = (',', '.', '[', ']', '\\', 'Enter', 'Escape')
 
-# confirm with Control: painting with a pen (e.g. an Apple Pencil), which does not
-# hover
-CONFIRM_MODIFIERS = Qt.KeyboardModifier.ControlModifier
-
-# Shift + digit gives a symbol that depends on the keyboard layout: the digit is
-# read from the native key (macOS, Windows), or from the symbols of common layouts
-_NATIVE_DIGITS = {
-    'darwin': {0x12: 1, 0x13: 2, 0x14: 3},
-    'win32': {0x31: 1, 0x32: 2, 0x33: 3},
-}
-_SHIFTED_DIGITS = {
-    Qt.Key.Key_1: 1,
-    Qt.Key.Key_Exclam: 1,
-    Qt.Key.Key_2: 2,
-    Qt.Key.Key_At: 2,
-    Qt.Key.Key_QuoteDbl: 2,
-    Qt.Key.Key_3: 3,
-    Qt.Key.Key_NumberSign: 3,
-    Qt.Key.Key_section: 3,
-    Qt.Key.Key_sterling: 3,
-}
-
-# napari's shortcuts of its own tools (e.g. 2: its paint brush) leave the magic
-# brush tools
-NAPARI_TOOL_ACTIONS = 'napari:activate_labels_'
-# marks the editor's key handlers and mouse callbacks (also on the copies of the
-# layer in the orthogonal views)
+# marks the editor's key handlers and mouse callbacks, also on the ortho view copies 
 EDITOR_CALLBACK = '_label_editor_callback'
 
 
@@ -71,20 +49,38 @@ def set_key_bindings(layer: Labels, bindings: dict) -> None:
             layer.bind_key(key, bindings[key], overwrite=True)
 
 
-def shift_digit(event) -> int | None:
-    """The digit of a Shift + digit key press, None for other keys."""
+def shift_digit(event: QKeyEvent) -> int | None:
+    """The digit of a Shift + digit key press, None for other keys. Shift + digit
+    gives a symbol that depends on the keyboard layout: the digit is read from the
+    native key (macOS, Windows), or from the symbols of common layouts."""
 
     modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
     if modifiers != Qt.KeyboardModifier.ShiftModifier:
         return None
-    native = _NATIVE_DIGITS.get(sys.platform)
+    native = {
+        'darwin': {0x12: 1, 0x13: 2, 0x14: 3, 0x15: 4},
+        'win32': {0x31: 1, 0x32: 2, 0x33: 3, 0x34: 4},
+    }.get(sys.platform)
     if native is not None and event.nativeVirtualKey():
         return native.get(event.nativeVirtualKey())
-    return _SHIFTED_DIGITS.get(event.key())
+    return {
+        Qt.Key.Key_1: 1,
+        Qt.Key.Key_Exclam: 1,
+        Qt.Key.Key_2: 2,
+        Qt.Key.Key_At: 2,
+        Qt.Key.Key_QuoteDbl: 2,
+        Qt.Key.Key_3: 3,
+        Qt.Key.Key_NumberSign: 3,
+        Qt.Key.Key_section: 3,
+        Qt.Key.Key_sterling: 3,
+        Qt.Key.Key_4: 4,
+        Qt.Key.Key_Dollar: 4,
+    }.get(event.key())
 
 
-def napari_tool_key(event) -> bool:
-    """Whether a key press is a shortcut of one of napari's labels tools."""
+def napari_tool_key(event: QKeyEvent) -> bool:
+    """Whether a key press is a shortcut of one of napari's labels tools (e.g. 2: its
+    paint brush)."""
 
     modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
     if modifiers or not 0 < event.key() < 128:
@@ -99,30 +95,29 @@ def napari_tool_key(event) -> bool:
     return any(
         str(binding) == key
         for action, bindings in shortcuts.items()
-        if action.startswith(NAPARI_TOOL_ACTIONS)
+        if action.startswith('napari:activate_labels_')
         for binding in bindings
     )
 
 
 class PenTracker(QObject):
-    """Event filter of the application: passes key presses to the editor, and
-    tracks whether presses come from a pen or a mouse, and with which modifiers."""
+    """Event filter of the application: passes key presses to the editor, and tracks
+    whether presses come from a pen or a mouse, and with which modifiers."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.stylus = False  # the last press came from a pen
-        self.confirm = False  # with confirm modifier held
-        self.near = False  # pen is near the screen
+        self.confirm = False  # the last press was with Control held
+        self.near = False  # a pen is near the screen
+        # called when Control is pressed
         self.on_confirm: Callable | None = None
-        # called with (receiver, event) for a shortcut: True keeps the shortcut from
-        # firing, the key goes to the receiver (see EditorKeys._claims_shortcut)
+
         self.on_shortcut: Callable | None = None
-        # called with (receiver, event) for a key press: True takes the key (it does
-        # not reach the receiver; see EditorKeys._on_key_press)
+ 
         self.on_key_press: Callable | None = None
         self._last_key = None
 
-    def eventFilter(self, obj, event) -> bool:
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         kind = event.type()
         if kind == QEvent.Type.ShortcutOverride:
             if self.on_shortcut is not None and self.on_shortcut(obj, event):
@@ -145,7 +140,9 @@ class PenTracker(QObject):
         elif kind == QEvent.Type.MouseButtonPress:
             device = event.pointingDevice().type()
             self.stylus = device == QInputDevice.DeviceType.Stylus
-            self.confirm = bool(event.modifiers() & CONFIRM_MODIFIERS)
+            self.confirm = bool(
+                event.modifiers() & Qt.KeyboardModifier.ControlModifier
+            )
         elif kind == QEvent.Type.TabletEnterProximity:
             self.near = True
         elif kind == QEvent.Type.TabletLeaveProximity:
@@ -154,10 +151,8 @@ class PenTracker(QObject):
 
 
 class EditorKeys:
-    """The key handling of editor.LabelEditor (mixed into it): the keys are bound
-    on the edited layer while it is visible, with the bindings from before kept to
-    restore them; Shift + digit and napari's tool shortcuts are taken from the
-    application's key events (see PenTracker)."""
+    """The key handling of a LabelEditor (mixed into it). Shift + digit and napari's
+    tool shortcuts are taken from the application's key events (see PenTracker)."""
 
     def active_keys(self) -> tuple[str, ...]:
         """The editor's keys that are bound now (see KEYS)."""
@@ -165,7 +160,12 @@ class EditorKeys:
         target = self.target_layer
         if target is None or not target.visible:
             return ()
-        return KEYS
+        tool = self.active_tool()
+        if tool == MORPH_TOOL:
+            return KEYS
+        if tool == FRAGMENT_TOOL and self._split is not None:
+            return (',', '.', 'Enter', 'Escape')
+        return (',', '.')
 
     def _update_keys(self) -> None:
         """Bind the editor's active keys, and the previous bindings of the others."""
@@ -189,7 +189,7 @@ class EditorKeys:
         if self.on_keys_changed is not None:
             self.on_keys_changed()
 
-    def _canvas_key(self, receiver) -> bool:
+    def _canvas_key(self, receiver: QObject) -> bool:
         """Whether a key is pressed in a canvas (main or orthogonal view) while
         editing the active layer."""
 
@@ -201,23 +201,28 @@ class EditorKeys:
             and self.viewer.layers.selection.active is target
         )
 
-    def _claims_shortcut(self, receiver, event) -> bool:
-        """Whether a key goes to the editor rather than to a shortcut (e.g. of
-        another plugin): Shift + 1, 2, 3, and its other keys that are bound now
-        (without modifiers), pressed in a canvas while editing (see _canvas_key)."""
-
+    def _claims_shortcut(self, receiver: QObject, event: QEvent) -> bool:
+        """Whether a key goes to the editor or somewhere else (another boudn shortcut). """
         if not self._canvas_key(receiver):
             return False
         if shift_digit(event) in TOOL_KEYS:
             return True
         if event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
             return False
-        return any(event.key() in QT_KEYS[key] for key in self.active_keys())
+        qt_keys = {
+            ',': (Qt.Key.Key_Comma,),
+            '.': (Qt.Key.Key_Period,),
+            '[': (Qt.Key.Key_BracketLeft,),
+            ']': (Qt.Key.Key_BracketRight,),
+            '\\': (Qt.Key.Key_Backslash,),
+            'Enter': (Qt.Key.Key_Return, Qt.Key.Key_Enter),
+            'Escape': (Qt.Key.Key_Escape,),
+        }
+        return any(event.key() in qt_keys[key] for key in self.active_keys())
 
-    def _on_key_press(self, receiver, event) -> bool:
-        """Shift + 1, 2, 3 (see TOOL_KEYS) pick a magic brush tool, napari's
-        shortcuts of its own tools (e.g. 2: its paint brush) leave it, in a canvas
-        while editing (see _canvas_key). Returns whether the editor took the key."""
+    def _on_key_press(self, receiver: QObject, event: QEvent) -> bool:
+        """Shift + 1, 2, 3, 4 pick a magic brush tool. A single '2' just goes to napari's 
+         brush as before. Returns whether the editor took the key."""
 
         if not self._canvas_key(receiver):
             return False
@@ -226,10 +231,10 @@ class EditorKeys:
                 self.set_tool(TOOL_KEYS[digit])
             return True
         if self.tool is not None and napari_tool_key(event):
-            self._set_tool(None)  # (then napari sets the mode)
+            self._set_tool(None)  
         return False
 
-    def key_handler(self, key: str):
+    def key_handler(self, key: str) -> Callable:
         """Key binding callback for key, on the edited layer or one of its copies."""
 
         def handler(layer: Labels | None = None) -> None:
@@ -242,5 +247,25 @@ class EditorKeys:
         """Handle a key press (layer: the edited layer, or its copy in an orthogonal
         view)."""
 
-        if key in (DEC_TOL_KEY, INC_TOL_KEY):
-            self.change_tolerance(looser=key == INC_TOL_KEY)
+        if layer is not None:
+            self._brush_layer = layer  # (the plane of a 2D step)
+        tool = self.active_tool()
+        if key in (',', '.'):
+            if tool == MORPH_TOOL:
+                self.change_smoothness(more=key == '.')
+            elif tool == FRAGMENT_TOOL:
+                self.change_split_position(larger=key == '.')
+            else:
+                self.change_tolerance(looser=key == '.')
+        elif key in ('[', ']', '\\'):
+            self.morph({'[': 'erode', ']': 'dilate', '\\': 'smooth'}[key])
+        elif key == 'Enter':
+            if tool == MORPH_TOOL:
+                self.apply_morph()
+            else:
+                self.apply_split()
+        elif key == 'Escape':
+            if tool == MORPH_TOOL:
+                self.discard_morph()
+            else:
+                self.discard_split()
