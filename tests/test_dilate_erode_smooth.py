@@ -1,352 +1,337 @@
-"""PARKED: the tests of dilate / erode / smooth (D), as they were in test_editor.py
-(see napari_magic_brush_tools/dilate_erode_smooth.py). Skipped while D is not part
-of the editor."""
+"""The dilate / erode / smooth tool (see napari_magic_brush_tools.dilate_erode_smooth).
+The editor fixtures are those of test_editor."""
 
+import time
+
+import numpy as np
 import pytest
+from napari.utils.key_bindings import coerce_keybinding
+from scipy import ndimage as ndi
 
-pytest.skip(
-    'dilate / erode / smooth are parked (dilate_erode_smooth.py)',
-    allow_module_level=True,
-)
-
-import numpy as np  # noqa: E402
-from napari.utils.key_bindings import coerce_keybinding  # noqa: E402
-from scipy import ndimage as ndi  # noqa: E402
-
-from napari_magic_brush_tools.dilate_erode_smooth import (  # noqa: E402
-    DILATE,
-    SMOOTH_KEY,
-    UNDO_BUTTON,
-)
-from napari_magic_brush_tools.editor import (  # noqa: E402
-    GREEN,
-    HOVER_DELAY,
-    LabelEditor,
-)
-from tests.test_editor import (  # noqa: E402
+from napari_magic_brush_tools.editor import LabelEditor
+from napari_magic_brush_tools.keybindings import MORPH_TOOL
+from tests.test_editor import (  # noqa: F401  (fixtures)
     _atoms,
     _click,
-    _data,
-    _hover,
+    _magic_tools,
+    setup,
 )
 
 
-def test_dilate_keys(setup):
-    """The tolerance and stiffness keys are bound while editing, D only in pan /
-    zoom mode, [ ] \\ Enter Escape only after D: otherwise napari's own shortcuts
-    work (e.g. [ and ] for the paint brush), or the bindings the layer had before."""
+def _synchronous(editor):
+    """Update the outline right away after every change (as test_editor's, but
+    without forcing a new start: the outline is kept)."""
 
+    editor._schedule_hover = lambda force=False, defer=False: (
+        editor._update_hover(force=force)
+    )
+    return editor
+
+
+@pytest.fixture
+def morph(setup):  # noqa: F811  (the fixture of test_editor)
     viewer, editor = setup
+    return viewer, _synchronous(editor)
+
+
+def _two_labels(target):
+    """Label 3 and label 7 side by side (touching at x = 39 / 40)."""
+
+    target.data[:] = 0
+    target.data[:, 5:15, 30:40] = 3
+    target.data[:, 5:15, 40:50] = 7
+    target.selected_label = 3
+
+
+def _outline(editor):
+    return editor.outline_mask().copy()
+
+
+def test_morph_keys(morph):
+    """[ ] \\ and Enter are bound only with the tool (otherwise the bindings the
+    layer had before work), , and . change the smoothness there."""
+
+    viewer, editor = morph
     target = editor.target_layer
 
     def bound(key):
         return target.keymap.get(coerce_keybinding(key))
 
     editor.set_target(None)
-    # (another plugin)
-    target.bind_key(SMOOTH_KEY, lambda layer: None, overwrite=True)
+    target.bind_key(
+        '\\', lambda layer: None, overwrite=True
+    )  # (another plugin)
+    previous = bound('\\')
     editor.set_target(target)
+    target.mode = 'pan_zoom'  # (the fragment tool)
+    assert bound('[') is None and bound('\\') is previous
+    editor.set_tool(MORPH_TOOL)
+    assert all(bound(key) for key in ('[', ']', 'Enter'))
+    assert bound('\\') is not previous
+    tolerance, smoothness = editor.tolerance, editor.smoothness
+    editor.on_key('.', target)
+    assert editor.smoothness > smoothness and editor.tolerance == tolerance
+    editor.set_tool(None)
     target.mode = 'paint'
-    assert bound(',') and bound('.') and bound(';') and bound("'")
-    assert bound('[') is None and bound('d') is None
-    target.mode = 'pan_zoom'
-    assert bound('d') and bound('[') is None
-    previous = bound(SMOOTH_KEY)
-    assert (
-        previous is not None and previous is editor._previous_keys[SMOOTH_KEY]
-    )
-    _hover(editor, (5, 10, 44))
-    editor.on_key('d', target)
-    assert bound('[') and bound('Enter') and bound(SMOOTH_KEY) is not previous
-    editor.on_key('Escape', target)
-    assert bound('[') is None and bound(SMOOTH_KEY) is previous
-    target.visible = False
-    assert bound(',') is None
-    target.visible = True
-    editor.set_target(None)
-    assert bound(',') is None and bound(SMOOTH_KEY) is previous
+    assert bound('[') is None and bound('\\') is previous
+    editor.on_key('.', target)
+    assert editor.tolerance > tolerance
 
 
-def test_dilate_claims_shortcut(setup, qtbot):
-    """While its keys are bound, the editor claims them in the canvas: other
-    shortcuts (e.g. of other plugins) do not fire."""
+def test_outline_and_click(morph):
+    """The tool outlines the current label in green right away; a click on another
+    label takes that one instead (forgetting the changes, without editing)."""
 
-    from qtpy.QtCore import QEvent, Qt
-    from qtpy.QtGui import QKeyEvent
-
-    viewer, editor = setup
+    viewer, editor = morph
     target = editor.target_layer
-    canvas = viewer.window._qt_viewer.canvas.native
-
-    def override(key, modifiers=Qt.KeyboardModifier.NoModifier):
-        event = QKeyEvent(QEvent.Type.ShortcutOverride, key, modifiers)
-        return editor.pen.eventFilter(canvas, event) and event.isAccepted()
-
-    target.mode = 'paint'
-    assert override(Qt.Key.Key_Period)  # (the tolerance)
-    assert not override(Qt.Key.Key_D)  # (only in pan / zoom)
-    target.mode = 'pan_zoom'
-    assert override(Qt.Key.Key_D)
-    assert not override(Qt.Key.Key_D, Qt.KeyboardModifier.ShiftModifier)
-    assert not override(Qt.Key.Key_Backslash)  # (only after D)
-    _hover(editor, (5, 10, 44))
-    editor.on_key('d', target)
-    assert override(Qt.Key.Key_Backslash) and override(Qt.Key.Key_Return)
-    # not in other widgets, nor for another layer
-    assert not editor._claims_shortcut(viewer.window._qt_window, None)
-    viewer.layers.selection.active = viewer.layers['image']
-    assert not override(Qt.Key.Key_Backslash)
-
-
-def test_dilate_paint_events(setup):
-    """Each write of D and split is a paint event with one value, the selected
-    label while it is written (as with napari's paint tools, e.g. for
-    napari-track-edit). The writes of D are one undo step."""
-
-    viewer, editor = setup
-    target = editor.target_layer
-    events = []
-
-    def on_paint(event):
-        values = {value for _, value in _atoms(event)}
-        events.append((int(target.selected_label), values))
-
-    target.events.paint.connect(on_paint)
-    target.data[1:9, 2:18, 30:38] = 0
-    target.data[1:9, 9, 30:38] = 7  # a thin protrusion of label 7
+    _two_labels(target)
     before = target.data.copy()
-    # D: smoothing removes the protrusion and fills the corners (two values)
-    _hover(editor, (5, 10, 10))
-    editor.stiffness = 1
-    editor.on_key('d', target)
+    editor.set_tool(MORPH_TOOL)
+    assert np.array_equal(editor.preview_layer.colormap.color_dict[1], [0.0, 1.0, 0.0, 1.0])
+    assert np.array_equal(editor.outline_mask(), target.data == 3)
     editor.on_key(']', target)
-    editor.on_key(SMOOTH_KEY, target)
-    editor.on_key('Enter', target)
-    assert events == [(0, {0}), (7, {7})]
-    target.undo()
+    assert editor.outline_mask().sum() > (target.data == 3).sum()
+    others = []
+    target.mouse_drag_callbacks.append(lambda layer, event: others.append(1))
+    _click(editor.on_mouse_drag, target, (5, 10, 45))
+    assert target.selected_label == 7
+    assert np.array_equal(editor.outline_mask(), target.data == 7)
+    assert np.array_equal(target.data, before)
+    # (a click on the background keeps the label)
+    _click(editor.on_mouse_drag, target, (5, 2, 10))
+    assert target.selected_label == 7
+    # another tool: no outline
+    editor.set_tool(None)
+    target.mode = 'paint'
+    editor.set_tool(MORPH_TOOL)
+    target.selected_label = 0
+    assert not editor.outline_mask().any()
+    editor.on_key(']', target)  # (no label: nothing)
     assert np.array_equal(target.data, before)
 
-    # split, split-delete
-    events.clear()
-    target.data[:] = _data()[1]
-    _click(editor.on_mouse_drag, target, (5, 10, 10))
-    _click(editor.on_mouse_drag, target, (5, 10, 30), modifiers=('Shift',))
-    assert events == [(8, {8})]
-    _click(editor.on_mouse_drag, target, (5, 10, 44))  # (label 3)
-    _click(
-        editor.on_mouse_drag,
-        target,
-        (5, 10, 46),
-        button=2,
-        modifiers=('Shift',),
-    )
-    assert events[-1] == (0, {0})
-    assert target.selected_label == 3
 
+def test_dilate_erode_smooth(morph):
+    """] / [ dilate the label into the background / erode it where it faces the
+    background by a pixel, \\ smooths it: other labels and the interfaces with them
+    stay. Enter applies, as one undo step of two paint events (one per value),
+    Escape discards."""
 
-def test_dilate_erode_smooth(setup):
-    """D, then ] / [ dilate the label into the background / erode it where it
-    faces the background by a pixel, \\ smooths it: other labels and the
-    interfaces with them stay."""
-
-    viewer, editor = setup
+    viewer, editor = morph
     target = editor.target_layer
-    target.data[:] = 0
-    target.data[:, 5:15, 30:40] = 3
-    target.data[:, 5:15, 40:50] = 7  # (touching label 3 at x = 39 / 40)
-    _hover(editor, (5, 10, 35))
-    editor.on_key('d', target)
-    assert editor.mode == DILATE and editor.label == 3
-    assert np.array_equal(editor.overlay.colormap.color_dict[1], GREEN)
-    assert np.array_equal(editor.outline_mask(), target.data == 3)
+    _two_labels(target)
+    before = target.data.copy()
+    editor.set_tool(MORPH_TOOL)
 
     # ] dilates into the background only
     editor.on_key(']', target)
-    grown = editor.outline_mask()
+    grown = _outline(editor)
     assert grown[5, 10, 29] and grown[5, 4, 35]
-    assert grown.sum() > (target.data == 3).sum()
-    assert not np.any(grown & (target.data == 7))
+    assert not np.any(grown & (before == 7))
+    _click(
+        editor.on_mouse_drag, target, (5, 10, 35)
+    )  # (same label: no change)
+    assert np.array_equal(editor.outline_mask(), grown)
+
+    # Escape discards the changes
     editor.on_key('Escape', target)
+    assert np.array_equal(editor.outline_mask(), before == 3)
+    editor.on_key(']', target)
+
+    # (start over: another label and back)
+    _click(editor.on_mouse_drag, target, (5, 10, 45))
+    _click(editor.on_mouse_drag, target, (5, 10, 35))
+    assert np.array_equal(editor.outline_mask(), before == 3)
 
     # [ erodes where the label faces the background (not along z: the image
     # border), the interface with label 7 stays
-    editor.on_key('d', target)
     for _ in range(3):
         editor.on_key('[', target)
-    shrunk = editor.outline_mask()
+    shrunk = _outline(editor)
     assert not shrunk[5, 10, 32] and not shrunk[5, 7, 35]
     assert shrunk[5, 10, 33] and shrunk[0, 10, 35]
     assert np.all(shrunk[:, 8:12, 39])  # (the interface)
-    # (steps are undone with the mouse back button)
-    _click(editor.on_mouse_drag, target, (5, 10, 35), button=UNDO_BUTTON)
-    assert editor.outline_mask().sum() > shrunk.sum()
-    editor.on_key(']', target)
-    final = editor.outline_mask()
+    events = []
+    target.events.paint.connect(
+        lambda event: events.append(
+            (int(target.selected_label), {v for _, v in _atoms(event)})
+        )
+    )
     editor.on_key('Enter', target)
-    assert np.array_equal(target.data == 3, final)
-    assert np.all(target.data[:, 5:15, 40:50] == 7)
+    assert np.array_equal(target.data == 3, shrunk)
+    assert np.array_equal(target.data == 7, before == 7)
+    assert events == [(0, {0})]  # (only erased)
+    assert np.array_equal(editor.outline_mask(), shrunk)  # (goes on)
+    target.undo()
+    assert np.array_equal(target.data, before)
 
     # \\ smooths: a thin protrusion goes, the interface stays
-    target.data[:] = 0
-    target.data[:, 5:15, 30:40] = 3
-    target.data[:, 5:15, 40:50] = 7
     target.data[:, 9, 20:30] = 3
-    editor.stiffness = 1
-    editor.on_key(SMOOTH_KEY, target)  # (only in D)
-    assert editor.mode is None
-    editor.on_key('d', target)
-    editor.on_key(SMOOTH_KEY, target)
-    smooth = editor.outline_mask()
+    target.events.data(value=target.data)
+    editor.set_smoothness(1)
+    editor.on_key('\\', target)
+    smooth = _outline(editor)
     assert not smooth[5, 9, 22]
     assert np.all(smooth[:, 7:13, 33:40])
     assert not np.any(smooth & (target.data == 7))
-    # D is discarded with another tool
+    # another tool discards
     target.mode = 'paint'
-    assert editor.mode is None
+    assert not np.any(editor.outline_mask() & (target.data == 3))
 
 
-def test_smooth_large_radius(setup):
-    """\\ with a large radius in 3D is fast (an FFT convolution)."""
+def test_preserve_labels_and_interfaces(morph):
+    """Without the layer's preserve labels, ] dilates into other labels; without
+    preserve interfaces, [ erodes where the label faces them. Changing a setting
+    redoes the last step right away (from the outline before it)."""
 
-    import time
-
-    viewer, editor = setup
+    viewer, editor = morph
     target = editor.target_layer
-    target.data[:] = 0
-    target.data[:, 2:18, 10:70] = 3
-    target.data[:, 9, 0:10] = 3
-    editor.stiffness = 1
-    _hover(editor, (5, 10, 35))
-    editor.on_key('d', target)
-    start = time.perf_counter()
-    editor.on_key(SMOOTH_KEY, target)
-    assert time.perf_counter() - start < 1
-    assert not editor.outline_mask()[5, 9, 3]
-
-
-def _disc_editor(viewer, label_radius):
-    """A blurred bright disc of radius 12, and a label of label_radius in it."""
-
-    yy, xx = np.ogrid[:60, :60]
-    distance = np.sqrt((yy - 30) ** 2 + (xx - 30) ** 2)
-    image = ndi.gaussian_filter((distance <= 12) * 100.0, 1)
-    target = viewer.add_labels((distance <= label_radius).astype(np.uint32))
-    editor = LabelEditor(viewer, image)
-    editor.set_target(target)
-    editor.last_position = (30, 30)
-    return editor, target, distance
-
-
-def test_dilate_snaps(make_napari_viewer):
-    """] and [ stop at the edge of a cell: dilating does not leave it, eroding from
-    outside does not enter it. With a tolerance of 1, they ignore the edges."""
-
-    editor, target, distance = _disc_editor(make_napari_viewer(), 4)
-    editor.on_key('d', target)
-    for _ in range(20):
-        editor.on_key(']', target)
-    assert distance[editor.outline_mask()].max() < 14
+    _two_labels(target)
+    editor.set_tool(MORPH_TOOL)
+    editor.on_key(']', target)
+    assert not editor.outline_mask()[5, 10, 40]
+    target.preserve_labels = False  # (redoes the ])
+    assert editor.outline_mask()[5, 10, 40]
+    assert not editor.outline_mask()[5, 10, 41]  # (one pixel only)
+    editor.on_key(']', target)
+    assert editor.outline_mask()[5, 10, 41]
+    # turning preserve labels on takes all other labels out of the outline
+    target.preserve_labels = True
+    assert not np.any(editor.outline_mask() & (target.data == 7))
+    assert editor.outline_mask()[5, 10, 28]  # (the background stays)
+    target.preserve_labels = False  # (redoes the last ])
     editor.on_key('Enter', target)
+    assert target.data[5, 10, 40] == 3 and target.data[5, 10, 41] == 7
 
-    target.data[:] = distance <= 25
-    editor.on_key('d', target)
-    for _ in range(20):
-        editor.on_key('[', target)
-    assert distance[editor.outline_mask()].max() > 11
-    editor.on_key('Escape', target)
-
-    target.data[:] = distance <= 4
-    editor.tolerance = 1
-    editor.on_key('d', target)
-    for _ in range(20):
-        editor.on_key(']', target)
-    assert distance[editor.outline_mask()].max() > 20
+    _two_labels(target)
+    target.events.data(value=target.data)
+    editor.on_key('[', target)
+    assert editor.outline_mask()[5, 10, 39]
+    assert not editor.outline_mask()[5, 10, 30]  # (faces the background)
+    eroded = _outline(editor)
+    editor.set_preserve_interfaces(False)  # (redoes the [)
+    assert not editor.outline_mask()[5, 10, 39]
+    assert editor.outline_mask()[5, 10, 38]  # (one pixel only)
+    editor.set_preserve_interfaces(True)
+    assert np.array_equal(editor.outline_mask(), eroded)
 
 
-def test_dilate_replays(make_napari_viewer, qtbot):
-    """Changing the tolerance or stiffness redoes the D steps with the new setting
-    (also the ones that do nothing with it, for the next change), and they can
-    still be undone one by one."""
+def test_erode_after_dilating_into_labels(morph):
+    """With preserve interfaces, [ gives back what ] took from other labels (they
+    keep their label, so that leaves no gap), also where the label is surrounded
+    by other labels."""
 
-    editor, target, distance = _disc_editor(make_napari_viewer(), 4)
-    editor.tolerance = 1
-    editor.on_key('d', target)
-    for _ in range(15):
-        editor.on_key(']', target)
-    plain = editor.outline_mask().copy()
-    assert distance[plain].max() > 17
+    viewer, editor = morph
+    target = editor.target_layer
+    _two_labels(target)
+    target.data[:, 5:15, 20:30] = 8
+    target.data[:, 15:19, 20:50] = 9
+    target.data[:, 1:5, 20:50] = 10
+    target.preserve_labels = False
+    editor.preserve_interfaces = True
+    editor.set_tool(MORPH_TOOL)
+    editor.on_key(']', target)
+    assert editor.outline_mask()[5, 10, 40] and editor.outline_mask()[5, 4, 35]
+    editor.on_key('[', target)
+    outline = editor.outline_mask()
+    assert not outline[5, 10, 40] and not outline[5, 4, 35]
+    assert np.all(outline[5, 6:14, 31:39])  # (the label itself stays)
+    assert not np.any(outline & ~(target.data == 3))
 
-    def change(tolerance):
-        editor.set_tolerance(tolerance)
-        qtbot.wait(int(HOVER_DELAY * 2000))
-        return editor.outline_mask().copy()
 
-    assert distance[change(0.5)].max() < 14
-    assert np.array_equal(change(1), plain)
-    editor.undo_step()
-    undone = editor.outline_mask().copy()
-    assert undone.sum() < plain.sum()
+def test_n_edit_dimensions(morph):
+    """With n edit dims 2, the steps change the displayed plane only (changing it
+    redoes the last step)."""
+
+    viewer, editor = morph
+    target = editor.target_layer
+    _two_labels(target)
+    viewer.dims.set_point(0, 4)
+    editor.set_tool(MORPH_TOOL)
+    editor.on_key(']', target)
+    changed = editor.outline_mask() != (target.data == 3)
+    assert np.any(np.delete(changed, 4, axis=0))
+    target.n_edit_dimensions = 2  # (redoes the ])
+    changed = editor.outline_mask() != (target.data == 3)
+    assert np.any(changed[4]) and not np.any(np.delete(changed, 4, axis=0))
     editor.on_key('Enter', target)
-    assert np.array_equal(target.data == 1, undone)
-
-    # the smoothing of a square follows the stiffness
-    target.data[:] = 0
-    target.data[15:45, 15:45] = 1
-    editor.stiffness = 0.2
-    editor.on_key('d', target)
-    editor.on_key('\\', target)
-    smoothed = editor.outline_mask().copy()
-    editor.set_stiffness(1)
-    qtbot.wait(int(HOVER_DELAY * 2000))
-    assert editor.outline_mask().sum() < smoothed.sum()
-    editor.set_stiffness(0.2)
-    qtbot.wait(int(HOVER_DELAY * 2000))
-    assert np.array_equal(editor.outline_mask(), smoothed)
+    assert target.data[4, 10, 29] == 3 and target.data[3, 10, 29] == 0
 
 
-def test_dilate_anisotropic(setup):
+def test_anisotropic(morph):
     """With a lower resolution along z, z takes a step only every few steps."""
 
-    viewer, editor = setup
-    editor.tolerance = 1  # (plain steps)
+    viewer, editor = morph
     target = editor.target_layer
     target.scale = (4, 1, 1)
     target.data[:] = 0
-    target.data[5, 9:11, 68:70] = 3  # (the middle of cell 3: flat)
+    target.data[5, 9:11, 68:70] = 3
     target.selected_label = 3
-    editor.on_key('d', target)
+    editor.set_tool(MORPH_TOOL)
     for _ in range(4):
         editor.on_key(']', target)
-    z = np.nonzero(editor.outline_mask())[0]
-    x = np.nonzero(editor.outline_mask())[2]
+    z, _, x = np.nonzero(editor.outline_mask())
     assert z.max() - z.min() == 2  # (one step along z)
     assert x.max() - x.min() >= 1 + 2 * 3
 
 
-def test_dilate_preserve_labels(setup):
-    """Without the layer's preserve labels, D dilates into other labels; without
-    preserve interfaces, it erodes where the label faces them."""
+def test_smoothness(make_napari_viewer):
+    """A higher smoothness smooths more (a square gets rounder corners); changing
+    it redoes the last smoothing right away (from the outline before it), but
+    not after another step."""
 
-    viewer, editor = setup
-    target = editor.target_layer
-    target.preserve_labels = False
-    target.data[:] = 0
-    target.data[:, 5:15, 30:40] = 3
-    target.data[:, 5:15, 40:50] = 7
-    _hover(editor, (5, 10, 35))
-    editor.on_key('d', target)
+    viewer = make_napari_viewer()
+    labels = np.zeros((60, 60), dtype=np.uint32)
+    labels[15:45, 15:45] = 1
+    target = viewer.add_labels(labels)
+    editor = _synchronous(LabelEditor(viewer, np.zeros((60, 60))))
+    editor.set_target(target)
+    target.selected_label = 1
+    editor.set_tool(MORPH_TOOL)
+    editor.set_smoothness(0.6)
+    editor.on_key('\\', target)
+    little = _outline(editor)
+    assert little.sum() < (labels == 1).sum()
+    assert not little[15, 15] and little[15, 30]  # (rounder corners)
+    editor.set_smoothness(1)
+    more = _outline(editor)
+    assert more.sum() < little.sum()
+    editor.set_smoothness(0.6)
+    assert np.array_equal(editor.outline_mask(), little)
+    # after another step, the smoothness is for the next \\ only
     editor.on_key(']', target)
-    grown = editor.outline_mask()
-    assert grown[5, 10, 40] and grown[5, 10, 29]
-    editor.on_key('Enter', target)
-    assert target.data[5, 10, 40] == 3
-    # (preserve interfaces: it does not shrink where it faces label 7)
-    editor.on_key('d', target)
-    editor.on_key('[', target)
-    assert editor.outline_mask()[5, 10, 40]
-    assert not editor.outline_mask()[5, 10, 29]  # (faces the background)
-    editor.on_key('Escape', target)
-    editor.preserve_interfaces = False
-    editor.on_key('d', target)
-    editor.on_key('[', target)
-    assert not editor.outline_mask()[5, 10, 40]
+    grown = _outline(editor)
+    editor.set_smoothness(1)
+    assert np.array_equal(editor.outline_mask(), grown)
+
+
+def test_smooth_large_radius(morph):
+    """\\ with a large radius in 3D is fast (an FFT convolution)."""
+
+    viewer, editor = morph
+    target = editor.target_layer
+    target.data[:] = 0
+    target.data[:, 2:18, 10:70] = 3
+    target.data[:, 9, 0:10] = 3
+    target.selected_label = 3
+    editor.set_tool(MORPH_TOOL)
+    editor.set_smoothness(1)
+    start = time.perf_counter()
+    editor.on_key('\\', target)
+    assert time.perf_counter() - start < 1
+    assert not editor.outline_mask()[5, 9, 3]
+    assert ndi.label(editor.outline_mask())[1] == 1
+
+
+def test_steps_while_hidden(morph):
+    """Hiding the layer keeps the changes (their outline shows again)."""
+
+    viewer, editor = morph
+    target = editor.target_layer
+    _two_labels(target)
+    editor.set_tool(MORPH_TOOL)
+    editor.on_key(']', target)
+    grown = _outline(editor)
+    target.visible = False
+    editor._update_hover(force=True)
+    target.visible = True
+    assert np.array_equal(editor.outline_mask(), grown)

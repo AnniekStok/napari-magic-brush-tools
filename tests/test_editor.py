@@ -7,31 +7,33 @@ import pytest
 from napari.layers import Labels
 from napari.layers.labels._labels_mouse_bindings import draw
 from napari.utils.key_bindings import coerce_keybinding
+from scipy import ndimage as ndi
 
-from napari_magic_brush_tools import editor as editor_module
+from napari_magic_brush_tools import brush as brush_module
 from napari_magic_brush_tools import region_growing as rg
-from napari_magic_brush_tools.editor import (
-    HOVER_DELAY,
-    MEMBRANES,
-    NUCLEI,
-    RED,
-    SETTING_STEP,
-    TOOL_MODES,
-    LabelEditor,
-)
+from napari_magic_brush_tools.editor import TOOL_MODES, LabelEditor
+from napari_magic_brush_tools.fragment import Splitter
+from napari_magic_brush_tools.keybindings import MORPH_TOOL
 
 
 @pytest.fixture(autouse=True)
 def _magic_tools(monkeypatch):
     """The editors of these tests use the magic brush tool of the mode of the layer:
     napari's paint brush and eraser are the snapped ones, pan / zoom is the
-    fragment tool (see test_controls for picking the tools)."""
+    fragment tool, unless the dilate / erode / smooth tool is picked (see
+    test_controls for picking the tools)."""
 
-    tools = {mode: tool for tool, mode in TOOL_MODES.items()}
+    tools = {
+        mode: tool for tool, mode in TOOL_MODES.items() if tool != MORPH_TOOL
+    }
 
     def active_tool(self, layer=None):
         layer = layer or self.target_layer
-        return None if layer is None else tools.get(layer.mode)
+        if layer is None:
+            return None
+        if self.tool == MORPH_TOOL and layer.mode == TOOL_MODES[MORPH_TOOL]:
+            return MORPH_TOOL
+        return tools.get(layer.mode)
 
     monkeypatch.setattr(LabelEditor, 'active_tool', active_tool)
 
@@ -74,7 +76,7 @@ def _no_smoothing(monkeypatch):
     """The brush takes the grown region as it is (exact: see test_smoothing)."""
 
     monkeypatch.setattr(
-        LabelEditor, '_smooth', lambda self, sl, take, *args: take
+        LabelEditor, '_smooth_stroke', lambda self, sl, take, *args: take
     )
 
 
@@ -189,7 +191,7 @@ def _x_range(mask):
 
 def test_overlay(setup):
     viewer, editor = setup
-    overlay = editor.overlay
+    overlay = editor.preview_layer
     assert overlay.data.dtype == np.uint8
     assert not overlay.data.any()
     assert viewer.layers[-1] is overlay
@@ -231,8 +233,8 @@ def test_paint(setup, monkeypatch):
     _hover(editor, (5, 10, 69))
     outline = editor.outline_mask()
     assert _x_range(outline) == (60, 77)  # between the membranes
-    assert outline[5, 10, 69] and editor.overlay.visible
-    assert np.allclose(editor._color[:3], target.get_color(9)[:3])
+    assert outline[5, 10, 69] and editor.preview_layer.visible
+    assert np.allclose(editor._colors[0][:3], target.get_color(9)[:3])
 
     events = []
     target.events.paint.connect(
@@ -249,7 +251,7 @@ def test_paint(setup, monkeypatch):
 
     # no outline with other tools
     target.mode = 'pan_zoom'
-    assert not editor.overlay.visible and not editor.outline_mask().any()
+    assert not editor.preview_layer.visible and not editor.outline_mask().any()
 
 
 def test_erase(setup, monkeypatch):
@@ -262,14 +264,14 @@ def test_erase(setup, monkeypatch):
     target.selected_label = 7
     target.mode = 'erase'
     _hover(editor, (5, 10, 30))  # (cell 1, label 7)
-    assert np.array_equal(editor._color, RED)
+    assert np.array_equal(editor._colors[0], [1.0, 0.0, 0.0, 1.0])
     erased = editor.outline_mask()
     assert _x_range(erased) == (21, 37)
     _brush(target, [(5, 10, 30)], mode='erase')
     assert np.mean(target.data[cell(1)] == 0) > 0.98
     assert np.all(target.data[cell(0)] == 7)
     # nothing left to erase there
-    assert not editor.outline_mask().any() and not editor.overlay.visible
+    assert not editor.outline_mask().any() and not editor.preview_layer.visible
 
 
 def test_drag(setup):
@@ -309,7 +311,7 @@ def test_brush_follows_settings(setup):
     # another label: not over label 3 (preserve labels)
     target.selected_label = 9
     assert not editor.outline_mask()[5, 10, 44]
-    assert np.allclose(editor._color[:3], target.get_color(9)[:3])
+    assert np.allclose(editor._colors[0][:3], target.get_color(9)[:3])
     target.preserve_labels = False
     assert editor.outline_mask()[5, 10, 44]
     target.preserve_labels = True
@@ -318,7 +320,7 @@ def test_brush_follows_settings(setup):
     # tolerance
     editor.set_tolerance(1)  # (the plain brush: crosses the membranes)
     assert _x_range(editor.outline_mask())[1] > 60
-    editor.set_tolerance(SETTING_STEP)
+    editor.set_tolerance(0.05)
     assert _x_range(editor.outline_mask())[1] < 58
 
 
@@ -332,10 +334,10 @@ def test_boundaries(setup):
     target.selected_label = 9
     _hover(editor, (5, 10, 69))  # (cell 3: x 60 to 77, membranes at 58 and 78)
     assert _x_range(editor.outline_mask()) == (60, 77)
-    editor.set_boundary(MEMBRANES)
+    editor.set_boundary('membranes')
     low, high = _x_range(editor.outline_mask())
     assert low in (58, 59) and high in (78, 79)
-    editor.set_boundary(NUCLEI)
+    editor.set_boundary('nuclei')
     assert _x_range(editor.outline_mask()) == (60, 77)
     with pytest.raises(ValueError, match='boundary'):
         editor.set_boundary('dark lines')
@@ -390,24 +392,21 @@ def test_brush_snapped_while_editing(setup):
 
 
 def test_opacity(setup):
-    """While editing, the edited layer has at most half opacity (the outline stands
-    out), its own opacity comes back after editing, unless the user changed it."""
+    """An opaque edited layer becomes translucent (0.7) while editing, a lower
+    opacity is kept, and it is not set back afterwards. The overlay is
+    opaque."""
 
     viewer, editor = setup
     target = editor.target_layer
-    assert target.opacity == 0.5 and editor.overlay.opacity == 1
+    assert target.opacity == 0.7 and editor.preview_layer.opacity == 1
     editor.set_target(None)
-    assert target.opacity == 0.7  # (napari's default)
     target.opacity = 1
     editor.set_target(target)
-    assert target.opacity == 0.5
-    target.opacity = 0.8  # (the user's choice is kept)
+    assert target.opacity == 0.7
     editor.set_target(None)
-    assert target.opacity == 0.8
+    assert target.opacity == 0.7
     target.opacity = 0.3
     editor.set_target(target)
-    assert target.opacity == 0.3
-    editor.set_target(None)
     assert target.opacity == 0.3
 
 
@@ -620,13 +619,14 @@ def test_tolerance_keys(setup):
 
     viewer, editor = setup
     target = editor.target_layer
+    target.mode = 'paint'  # (with the fragment tool: the stiffness)
     changes = []
     editor.on_tolerance_changed = changes.append
     assert editor.tolerance == 0.5
     editor.on_key('.', target)
     editor.on_key('.', target)
     editor.on_key(',', target)
-    assert editor.tolerance == pytest.approx(0.5 + SETTING_STEP)
+    assert editor.tolerance == pytest.approx(0.5 + 0.05)
     assert len(changes) == 3
     for _ in range(30):
         editor.on_key(',', target)
@@ -670,12 +670,12 @@ def test_smoothing(make_napari_viewer):
     target = viewer.add_labels(np.zeros(shape, dtype=np.uint32))
     editor = LabelEditor(viewer, np.zeros(shape, dtype=np.uint16))
     editor.set_target(target)
-    target.brush_size = 30  # (the full smoothing: see SMOOTHING)
+    target.brush_size = 30  # (the full smoothing: see Brush._smooth_stroke)
     everywhere = (slice(0, 60), slice(0, 60))
     reach = np.ones(shape, dtype=bool)
 
     def smooth(label, take, grows):
-        return editor._smooth(
+        return editor._smooth_stroke(
             everywhere, take, lambda sl: label[sl], grows, reach
         )
 
@@ -736,8 +736,8 @@ def test_plain_brush(setup, monkeypatch):
     def fail(*args, **kwargs):
         raise AssertionError('not for the plain brush')
 
-    monkeypatch.setattr(editor, '_smooth', fail)
-    monkeypatch.setattr(editor_module, 'grow_to_edges', fail)
+    monkeypatch.setattr(editor, '_smooth_stroke', fail)
+    monkeypatch.setattr(brush_module, 'grow_to_edges', fail)
     _hover(editor, (5, 10, 44))  # (next to label 3, over the membrane at 39)
     z, y, x = np.ogrid[: SHAPE[0], : SHAPE[1], : SHAPE[2]]
     ball = (z - 5) ** 2 + (y - 10) ** 2 + (x - 44) ** 2 <= 13.5**2
@@ -781,10 +781,12 @@ def test_split_label(setup):
 
     # shift + click without a click in the same label first does nothing
     _click(editor.on_mouse_drag, target, (5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert np.all(target.data[1:9, 2:18, 1:38] == 7)
 
     _click(editor.on_mouse_drag, target, (5, 10, 10))
     _click(editor.on_mouse_drag, target, (5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert np.all(target.data[cell(0)] == 7)
     assert np.all(target.data[cell(1)] == 8)
     assert set(np.unique(target.data)) == {0, 3, 7, 8}
@@ -796,6 +798,7 @@ def test_split_label(setup):
     editor.image[5, 10, 30] = 3000
     _click(editor.on_mouse_drag, target, (5, 10, 10))
     _click(editor.on_mouse_drag, target, (5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert np.all(target.data[cell(0)] == 7)
     assert np.all(target.data[cell(1)] == 8)
 
@@ -806,6 +809,7 @@ def test_split_label(setup):
     )
     _click(editor.on_mouse_drag, target, (5, 10, 25))
     _click(editor.on_mouse_drag, target, (5, 10, 10), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert np.all(target.data[cell(0)] == 7)
     assert np.all(target.data[1:9, 2:18, 22:30] == 8)
     assert target.selected_label == 7
@@ -820,6 +824,7 @@ def test_split_label(setup):
         button=2,
         modifiers=('Shift',),
     )
+    editor.on_key('Enter', target)  # (applies a split)
     assert not np.any(target.data[cell(0)])
     assert np.all(target.data[1:9, 2:18, 22:30] == 7)
     # (a right click without Shift does nothing)
@@ -840,9 +845,9 @@ def test_split_nuclei():
     image += np.random.default_rng(0).normal(0, 20, image.shape)
     mask = (image > 500) | ((x >= 28) & (x <= 34) & (abs(y - 20) <= 6))
     sl = (slice(0, 40), slice(0, 60))
-    part_a, part_b = rg.split_object(
+    part_a, part_b = Splitter(
         image, sl, mask, [(20, 15)], [(20, 45)], (1, 1)
-    )
+    ).split()
     assert np.all(part_a[:, :29][mask[:, :29]])
     assert np.all(part_b[:, 34:][mask[:, 34:]])
     assert np.all((part_a | part_b) == mask)
@@ -860,12 +865,14 @@ def test_merge_label(setup):
     target.data[1:9, 2:18, 50:55] = 3  # (a second fragment of label 3)
     _click(editor.on_mouse_drag, target, (5, 10, 10))
     _click(editor.on_mouse_drag, target, (5, 10, 44), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert np.all(target.data[1:9, 2:18, 42:47] == 7)
     assert np.all(target.data[1:9, 2:18, 50:55] == 3)  # (another fragment)
     assert target.selected_label == 7
     assert len(events) == 1 and {value for _, value in events[0]} == {7}
     # more fragments: the first label stays clicked
     _click(editor.on_mouse_drag, target, (5, 10, 52), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert not np.any(target.data == 3)
     target.undo()
     target.undo()
@@ -880,6 +887,7 @@ def test_merge_label(setup):
         button=2,
         modifiers=('Shift',),
     )
+    editor.on_key('Enter', target)  # (applies a split)
     assert np.all(target.data[1:9, 2:18, 42:47] == 3)
 
     # a drag, with or without Shift, does nothing
@@ -911,6 +919,7 @@ def test_paint_events(setup):
     # split, split-delete
     _click(editor.on_mouse_drag, target, (5, 10, 10))
     _click(editor.on_mouse_drag, target, (5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert events == [(8, {8})]
     _click(editor.on_mouse_drag, target, (5, 10, 44))  # (label 3)
     _click(
@@ -920,6 +929,7 @@ def test_paint_events(setup):
         button=2,
         modifiers=('Shift',),
     )
+    editor.on_key('Enter', target)  # (applies a split)
     assert events[-1] == (0, {0})
     assert target.selected_label == 3
 
@@ -930,7 +940,7 @@ def test_scale_change(setup):
     viewer, editor = setup
     target = editor.target_layer
     target.scale = (4, 1, 1)
-    assert tuple(editor.overlay.scale) == (4, 1, 1)
+    assert tuple(editor.preview_layer.scale) == (4, 1, 1)
     # the brush is a flat ellipsoid in pixels
     target.mode = 'paint'
     target.selected_label = 9
@@ -946,7 +956,7 @@ def test_anisotropic_brush():
     rng = np.random.default_rng(0)
     image = rng.normal(0, 1, (30, 120, 120))
     # texture without edges: the region is only limited by the brush
-    image = 100 + 800 * rg.ndi.gaussian_filter(image, (0.7, 3, 3))
+    image = 100 + 800 * ndi.gaussian_filter(image, (0.7, 3, 3))
     image += rng.normal(0, 5, image.shape)
     center = (15, 60, 60)
     for spacing in ((1, 1, 1), (4, 1, 1)):
@@ -966,7 +976,7 @@ def _blurred_disc(radius=12, blur=3.0):
 
     yy, xx = np.ogrid[:80, :80]
     disc = ((yy - 40) ** 2 + (xx - 40) ** 2 <= radius**2).astype(float)
-    image = 100 + 1000 * rg.ndi.gaussian_filter(disc, blur)
+    image = 100 + 1000 * ndi.gaussian_filter(disc, blur)
     return image + np.random.default_rng(0).normal(0, 5, image.shape)
 
 
@@ -998,7 +1008,7 @@ def test_edge_position():
     # no step edge: a bright membrane between two dark regions stays the edge
     image = np.full((60, 60), 100.0)
     image[:, 29:31] = 1000
-    image = rg.ndi.gaussian_filter(image, 1.5)
+    image = ndi.gaussian_filter(image, 1.5)
     image += np.random.default_rng(0).normal(0, 5, image.shape)
     regions = [
         rg.grow_to_edges(image, (30, 15), 20, (1, 1), 0.5, edge=e)[1]
@@ -1070,7 +1080,7 @@ def test_time_points(make_napari_viewer):
     editor = _synchronous(LabelEditor(viewer, image4))
     editor.set_target(target)
     assert editor.plane == (1,) and editor.image.shape == SHAPE
-    assert editor.overlay.data.shape == SHAPE
+    assert editor.preview_layer.data.shape == SHAPE
 
     events = []
     target.events.paint.connect(events.append)
@@ -1096,6 +1106,7 @@ def test_time_points(make_napari_viewer):
     target.mode = 'pan_zoom'
     _click(editor.on_mouse_drag, target, (0, 5, 10, 10))
     _click(editor.on_mouse_drag, target, (0, 5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     assert np.all(target.data[0][cell(1)] == 10)
     assert np.all(target.data[1][cell(1)] == 7)
 
@@ -1121,6 +1132,7 @@ def _edit_all(viewer, target, image):
     target.mode = 'pan_zoom'
     _click(editor.on_mouse_drag, target, (5, 10, 10))
     _click(editor.on_mouse_drag, target, (5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
     editor.close()
     return events
 
@@ -1255,6 +1267,42 @@ def test_n_edit_dimensions(setup):
     assert len(set(y)) > 1 and len(set(z)) > 1
 
 
+def test_split_merge_n_edit_dimensions(setup):
+    """With 2D n edit dims, the fragment tool splits and merges in the plane of the
+    (second) click only: the displayed plane of the view clicked in."""
+
+    viewer, editor = setup
+    target = editor.target_layer
+    target.n_edit_dimensions = 2
+    z, y, x = cell(1)
+    _click(editor.on_mouse_drag, target, (5, 10, 10))
+    _click(editor.on_mouse_drag, target, (5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
+    assert np.all(target.data[5, y, x] == 8)
+    assert np.all(target.data[1:5, y, x] == 7)
+    assert np.all(target.data[6:9, y, x] == 7)
+    assert np.all(target.data[(z, y, *cell(0)[2:])] == 7)
+
+    # merge: only the fragment in the plane
+    _click(editor.on_mouse_drag, target, (5, 10, 10))
+    _click(editor.on_mouse_drag, target, (5, 10, 44), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
+    assert np.all(target.data[5, 2:18, 42:47] == 7)
+    assert np.all(target.data[4, 2:18, 42:47] == 3)
+    target.undo()
+    target.undo()
+
+    # another plane displayed (as in an orthogonal view): z and x, at y = 10 (the
+    # first click is taken into the plane of the second)
+    viewer.dims.order = (1, 0, 2)
+    _click(editor.on_mouse_drag, target, (5, 4, 10))
+    _click(editor.on_mouse_drag, target, (3, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies a split)
+    assert np.all(target.data[z, 10, x] == 8)
+    assert np.all(target.data[z, 9, x] == 7)
+    assert np.all(target.data[z, 11, x] == 7)
+
+
 def test_plane_gradient(make_napari_viewer):
     """A 2D brush finds the edges of the plane only: a moving object (in TYX data,
     or another object in the next z slice) does not make edges across planes."""
@@ -1294,7 +1342,7 @@ def test_quick_changes(make_napari_viewer, qtbot, monkeypatch):
     target.mode = 'paint'
     target.selected_label = 9
     _hover(editor, (5, 10, 69))
-    qtbot.wait(int(HOVER_DELAY * 1000) + 50)
+    qtbot.wait(150)
     regions = []
     brush_region = editor._brush_region
     monkeypatch.setattr(
@@ -1307,9 +1355,9 @@ def test_quick_changes(make_napari_viewer, qtbot, monkeypatch):
     editor.on_key('.', target)
     assert len(regions) == 1  # (the first change)
     qtbot.waitUntil(lambda: len(regions) == 2, timeout=1000)
-    qtbot.wait(int(HOVER_DELAY * 1000) + 50)
+    qtbot.wait(150)
     assert len(regions) == 2
-    assert editor._hover[0][1] == editor._brush_settings(9)
+    assert editor._hover[0] == editor._brush_key((5, 10, 69), 9)
     editor.close()
 
 
@@ -1367,6 +1415,7 @@ def test_claim_press(setup, qtbot):
     click((5, 10, 10))
     assert others == [] and target.selected_label == 7  # (claimed)
     click((5, 10, 30), modifiers=('Shift',))
+    editor.on_key('Enter', target)  # (applies the split)
     assert others == []  # (claimed)
     assert np.all(target.data[cell(1)] == 8)
     before = target.data.copy()
