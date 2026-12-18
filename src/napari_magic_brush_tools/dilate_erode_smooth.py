@@ -83,7 +83,8 @@ def erode_dilate(
         preserved (np.ndarray): mask of the pixels of other labels that should be
             protected (preserve labels)
         interface (np.ndarray): mask of the pixels of other labels whose interface
-            with the region should be kept (preserve interfaces)
+            with the region should be kept (preserve interfaces). Where the region
+            covers them, erosion gives them back.
         count (int): the number of the step. The steps are alternately along the
             axes only and also diagonally (about round).
         ratios (np.ndarray): the pixel size of the finest axis over that of each
@@ -117,9 +118,11 @@ def erode_dilate(
     if dilate:
         return region | (ndi.binary_dilation(region, structure) & ~preserved)
     # erosion: identify background (excl interfaces) and dilate it, then subtract
-    # that from region.
+    # that from region. The pixels the region took over from other labels (e.g.
+    # by a dilation) go as well: they keep their own label, so that leaves no gap.
     side = ~ndi.binary_fill_holes(region | interface)
-    return region & ~ndi.binary_dilation(side, structure)
+    taken = interface & ndi.binary_dilation(~region, structure)
+    return region & ~ndi.binary_dilation(side, structure) & ~taken
 
 
 def smooth_region(
