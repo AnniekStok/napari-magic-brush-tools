@@ -1,7 +1,7 @@
 [project]
 name = "napari-magic-brush-tools"
 dynamic = ["version"]
-description = "Modified Labels controls for erasing and painting with intensity based snapping."
+description = "Extra Labels controls for erasing and painting with intensity based snapping."
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
@@ -30,7 +30,7 @@ requires-python = ">=3.11"
 # See best practices: https://napari.org/stable/plugins/building_a_plugin/best_practices.html
 dependencies = [
     "napari>=0.10",
-    "napari-orthogonal-views>=v0.6.0rc3",
+    "napari-orthogonal-views>=v0.6.0",
     "numpy",
     "qtpy",
     "scikit-image",
