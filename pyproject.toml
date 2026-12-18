@@ -49,7 +49,7 @@ dev = [
     "pytest",  # https://docs.pytest.org/en/latest/contents.html
     "pytest-qt",
     "napari[pyqt6]",
-    "pyqt6<6.12", 
+    "pyqt6<6.13", 
     "pytest-cov",  # https://pytest-cov.readthedocs.io/en/latest/
 ]
 
