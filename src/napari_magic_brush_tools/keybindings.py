@@ -28,7 +28,7 @@ TOOL_KEYS = {1: ERASE_TOOL, 2: PAINT_TOOL, 3: FRAGMENT_TOOL, 4: MORPH_TOOL}
 # the keys that the editor binds on the edited layer
 KEYS = (',', '.', '[', ']', '\\', 'Enter', 'Escape')
 
-# marks the editor's key handlers and mouse callbacks, also on the ortho view copies 
+# marks the editor's key handlers and mouse callbacks, also on the ortho view copies
 EDITOR_CALLBACK = '_label_editor_callback'
 
 
@@ -113,7 +113,7 @@ class PenTracker(QObject):
         self.on_confirm: Callable | None = None
 
         self.on_shortcut: Callable | None = None
- 
+
         self.on_key_press: Callable | None = None
         self._last_key = None
 
@@ -231,7 +231,7 @@ class EditorKeys:
                 self.set_tool(TOOL_KEYS[digit])
             return True
         if self.tool is not None and napari_tool_key(event):
-            self._set_tool(None)  
+            self._set_tool(None)
         return False
 
     def key_handler(self, key: str) -> Callable:

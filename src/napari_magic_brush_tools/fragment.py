@@ -104,7 +104,7 @@ class Splitter:
             )[outside]
             - thickness
         )
-        # combine two costs: narrowing favors local necks, thicknest-thickness adds a border cost to make pixels near the boundary more expensive to cut. 
+        # combine two costs: narrowing favors local necks, thicknest-thickness adds a border cost to make pixels near the boundary more expensive to cut.
         shape = (narrowing + border_weight * (thickest - thickness)) / thickest
 
         # the distance to each set of seeds, and the balls around them
@@ -138,7 +138,7 @@ class Splitter:
             balls.append(ball)
         balls[0] &= ~balls[1]
 
-        # the noise of the image in the object 
+        # the noise of the image in the object
         padded, inner = pad_box(sl, margins, image.shape)
         smooth_padded, _ = smooth_and_gradient(image, padded, spacing)
         smooth = smooth_padded[inner]
@@ -208,7 +208,7 @@ class Splitter:
         start = np.zeros(mask.shape, dtype=bool)
         for seed in seeds[0]:
             start[seed] = mask[seed]
-        if not start.any():  
+        if not start.any():
             start = balls[0]
         finite = np.isfinite(self.difference) & mask
         top = (
